@@ -1,73 +1,62 @@
-"""Configuration dataclasses for RankMixer academic reproduction."""
+"""Typed configuration dataclasses for RankMixer on Criteo-45M."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Literal
 
 
 MixingMode = Literal[
-    "token_mixing",     # Paper default: Multi-Head Token Mixing (Eq. 3-5)
-    "none",             # Ablation Table 2: w/o multi-head token mixing
-    "all_concat_mlp",   # Ablation Table 3: All-Concat-MLP
-    "all_share",        # Ablation Table 3: All-Share
-    "self_attention",   # Ablation Table 3: Self-Attention
+    "token_mixing",  # Paper default: Parameter-free Multi-Head Token Mixing (Eq. 3-5)
+    "none",  # Table 2 ablation: w/o multi-head token mixing
+    "all_concat_mlp",  # Table 3 ablation: All-Concat-MLP
+    "all_share",  # Table 3 ablation: All-Share
+    "self_attention",  # Table 3 ablation: Self-Attention
 ]
 
 FFNMode = Literal[
-    "per_token",        # Paper default: Dense Per-Token FFN (Eq. 6-9)
-    "shared",           # Ablation Table 2: Per-token FFN -> shared FFN
-    "dtsi_smoe",        # Paper Section 3.4: DTSI + ReLU Routing Sparse-MoE (Eq. 10-11)
-    "vanilla_smoe",     # Figure 3 baseline: Vanilla Top-k Softmax Sparse-MoE
-    "balanced_smoe",    # Figure 3 baseline: Vanilla Top-k SMoE + Load-Balance Loss
+    "per_token",  # Paper default: Fused Dense Per-Token FFN (Eq. 6-9)
+    "shared",  # Table 2 ablation: Per-token FFN -> shared FFN
+    "dtsi_smoe",  # Section 3.4: DTSI + ReLU Routing Sparse-MoE (Eq. 10-11)
+    "vanilla_smoe",  # Figure 3 baseline: Vanilla Top-k Softmax Sparse-MoE
+    "balanced_smoe",  # Figure 3 baseline: Vanilla Top-k SMoE + Load-Balance Loss
 ]
 
+OptimizerMode = Literal["adamw", "paper"]
 
-@dataclass(slots=True)
-class DatasetMeta:
-    """Vocabulary sizes and feature layout for heterogeneous tabular + sequence data."""
 
-    # User features
-    num_users: int
-    num_genders: int
-    num_ages: int
-    num_occupations: int
-    num_zips: int
-    num_user_act_buckets: int
-    num_user_rating_buckets: int
+@dataclass(frozen=True, slots=True)
+class CriteoSchema:
+    """Dataset metadata for Criteo Display Advertising Challenge (13 dense + 26 sparse)."""
 
-    # Candidate / Item features
-    num_items: int
-    num_decades: int
-    num_genres: int  # includes 0 as padding/unknown
-    num_item_pop_buckets: int
+    num_dense_fields: int
+    vocab_sizes: tuple[int, ...]  # Length 26; index 0 is reserved for <OOV>/<MISSING>
+    train_rows: int
+    val_rows: int
+    test_rows: int
 
-    # Context / Cross features
-    num_hours: int
-    num_weekdays: int
-    num_overlap_buckets: int
-    num_hist_len_buckets: int
-    num_recency_buckets: int
+    @property
+    def num_sparse_fields(self) -> int:
+        return len(self.vocab_sizes)
 
-    max_seq_len: int = 20
-    task_names: tuple[str, ...] = ("like", "strong_like")
+    @property
+    def total_fields(self) -> int:
+        return self.num_dense_fields + self.num_sparse_fields
 
 
 @dataclass(slots=True)
 class RankMixerConfig:
-    """Architecture configuration for RankMixer and its ablations."""
+    """Architecture configuration for RankMixer and its paper ablations."""
+
+    # Embedding space (Section 3.2)
+    embed_dim: int = 16  # Unified per-field embedding dimension for all 39 fields
 
     # Core scaling axes (Section 3.5)
-    num_tokens: int = 8              # T (paper sets H = T)
-    d_model: int = 128               # D (must be divisible by num_tokens)
-    num_layers: int = 2              # L
-    ffn_expansion: float = 2.0       # k (hidden dim = int(k * D))
-    dropout: float = 0.1
-
-    # Embedding dimensions (diverse dimensions across feature groups, Section 3.2)
-    id_emb_dim: int = 32
-    cat_emb_dim: int = 16
-    ctx_emb_dim: int = 8
+    num_tokens: int = 16  # T (paper sets H = T; e.g., T=16 for 100M, T=32 for 1B)
+    d_model: int = 256  # D (must be divisible by num_tokens)
+    num_layers: int = 2  # L (paper uses L=2 for both 100M and 1B)
+    ffn_expansion: float = 2.0  # k (hidden dim = int(k * D))
+    dropout: float = 0.0  # Criteo 1-epoch training typically uses 0.0-0.1
 
     # Architectural ablation switches (Tables 2 & 3)
     mixing_mode: MixingMode = "token_mixing"
@@ -76,18 +65,18 @@ class RankMixerConfig:
     use_layernorm: bool = True
 
     # Sparse-MoE hyperparameters (Section 3.4)
-    num_experts: int = 4             # N_e experts per token
-    expert_expansion: float = 0.5    # Each expert hidden dim = int(expert_expansion * D)
-    target_sparsity: float = 0.5     # Target active expert ratio s in (0, 1]
-    moe_l1_lambda: float = 5e-4      # Initial adaptive L1 coefficient lambda
+    num_experts: int = 4  # N_e experts per token
+    expert_expansion: float = 1.0  # Per-expert hidden dim = int(expert_expansion * D)
+    target_sparsity: float = 0.5  # Target active expert fraction s in (0, 1]
+    moe_l1_lambda: float = 5e-4  # Initial adaptive L1 coefficient lambda
     moe_l1_adapt_rate: float = 1.02  # Multiplicative step for adaptive lambda (ReMoE)
-    moe_lb_weight: float = 1e-2      # Load-balance loss weight for balanced_smoe
+    moe_lb_weight: float = 1e-2  # Switch load-balance weight for balanced_smoe
 
     def __post_init__(self) -> None:
         if self.d_model % self.num_tokens != 0:
             raise ValueError(
                 f"d_model ({self.d_model}) must be divisible by num_tokens ({self.num_tokens}) "
-                "because Multi-Head Token Mixing sets H = T."
+                "because Multi-Head Token Mixing enforces H = T."
             )
         if not (0.0 < self.target_sparsity <= 1.0):
             raise ValueError(f"target_sparsity must be in (0, 1], got {self.target_sparsity}")
@@ -95,18 +84,20 @@ class RankMixerConfig:
 
 @dataclass(slots=True)
 class TrainConfig:
-    """Training and evaluation hyperparameters."""
+    """Training, optimization, and NVIDIA CUDA runtime configuration."""
 
-    batch_size: int = 1024
-    epochs: int = 8
-    dense_lr: float = 1.5e-3
-    sparse_lr: float = 2.0e-3
-    weight_decay: float = 1e-4
-    optimizer: Literal["adamw", "paper"] = "adamw"  # "paper" = RMSprop(dense) + Adagrad(sparse)
+    batch_size: int = 4096
+    epochs: int = 1  # Standard 1-epoch CTR protocol on Criteo-45M
+    dense_lr: float = 1e-3
+    sparse_lr: float = 1e-3
+    weight_decay: float = 1e-5
+    optimizer: OptimizerMode = "adamw"  # "paper" = RMSprop(dense) + Adagrad(sparse)
     grad_clip: float = 1.0
     seed: int = 42
-    device: str = "auto"
-    use_amp: bool = False
-    early_stop_patience: int = 3
-    data_dir: str = "data/ml-1m"
-    extra_tags: dict[str, str] = field(default_factory=dict)
+    device: str = "auto"  # "auto" selects CUDA when available, else CPU
+    use_amp: bool = True  # BF16/FP16 autocast on NVIDIA CUDA
+    compile_model: bool = False  # Optional torch.compile on CUDA
+    preload_to_gpu: bool = False  # True on 40-80GB A100/H100 for zero host->device IO
+    log_interval: int = 500  # Steps between training progress logs
+    eval_every_steps: int = 0  # Optional mid-epoch validation interval (0 = end of epoch)
+    early_stop_patience: int = 2

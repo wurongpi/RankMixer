@@ -379,14 +379,14 @@ wheels = [
 
 [[package]]
 name = "rankmixer"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "torch" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "torch", specifier = ">=2.15.0" }]
+requires-dist = [{ name = "torch", specifier = ">=2.5" }]
 
 [[package]]
 name = "setuptools"

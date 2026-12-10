@@ -1,36 +1,39 @@
 """RankMixer: Scaling Up Ranking Models in Industrial Recommenders (arXiv:2507.15551v3).
 
-Pure modern PyTorch academic reproduction with zero external dependencies.
+Pure modern PyTorch academic reproduction on Criteo-45M with zero external dependencies.
 """
 
-from rankmixer.baselines import AutoInt, DCNv2, DLRMMLP
-from rankmixer.config import DatasetMeta, RankMixerConfig, TrainConfig
-from rankmixer.experiments import main
-from rankmixer.modules import (
+from rankmixer.config import CriteoSchema, RankMixerConfig, TrainConfig
+from rankmixer.models import (
+    DLRMMLP,
+    AutoInt,
+    CriteoFeatureEncoder,
+    DCNv2,
     DTSISparseMoEFFN,
+    ModelOutput,
     MultiHeadTokenMixing,
     PerTokenFFN,
     RankMixer,
     RankMixerBlock,
-    SemanticFeatureEncoder,
     SemanticTokenizer,
     VanillaSparseMoEFFN,
 )
 
+
 __all__ = [
     "AutoInt",
+    "CriteoFeatureEncoder",
+    "CriteoSchema",
     "DCNv2",
     "DLRMMLP",
     "DTSISparseMoEFFN",
-    "DatasetMeta",
+    "ModelOutput",
     "MultiHeadTokenMixing",
     "PerTokenFFN",
     "RankMixer",
     "RankMixerBlock",
     "RankMixerConfig",
-    "SemanticFeatureEncoder",
     "SemanticTokenizer",
     "TrainConfig",
     "VanillaSparseMoEFFN",
-    "main",
 ]

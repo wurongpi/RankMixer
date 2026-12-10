@@ -1,4 +1,4 @@
-"""Modern NVIDIA-CUDA-first training and evaluation engine for RankMixer."""
+"""NVIDIA-CUDA-first training and evaluation engine for Criteo-45M."""
 
 from __future__ import annotations
 
@@ -11,40 +11,38 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from rankmixer.config import TrainConfig
-from rankmixer.data import ML1MDataset, SplitTensors, TensorBatchLoader
-from rankmixer.metrics import (
+from rankmixer.data.criteo import CriteoDataset, CriteoSplit
+from rankmixer.data.loader import CriteoBatch, CriteoBatchLoader
+from rankmixer.engine.metrics import (
     binary_auc,
     binary_logloss,
     count_parameters,
     estimate_dense_flops_per_batch,
-    user_auc,
 )
-from rankmixer.modules import ModelOutput
+from rankmixer.models.rankmixer import ModelOutput
 
 
 @dataclass(slots=True)
 class EvalMetrics:
-    """Evaluation snapshot across multi-task objectives."""
+    """Evaluation snapshot on Criteo validation or test split."""
 
-    like_auc: float
-    like_uauc: float
-    like_logloss: float
-    strong_like_auc: float
-    strong_like_uauc: float
+    auc: float
+    logloss: float
     active_expert_ratio: float
     latency_ms_per_batch: float
+    throughput_samples_per_sec: float
     token_active_ratios: list[list[float]] | None = None
 
 
 @dataclass(slots=True)
 class RunResult:
-    """Complete result record for a single trained model."""
+    """Structured result record for one trained model."""
 
     name: str
     dense_params: int
     sparse_params: int
     flops_per_512: int
-    best_epoch: int
+    best_step: int
     train_seconds: float
     val: EvalMetrics
     test: EvalMetrics
@@ -63,7 +61,7 @@ def _split_dense_sparse_params(model: nn.Module) -> tuple[list[nn.Parameter], li
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if "embedding" in name.lower() or ".emb" in name.lower():
+        if "sparse_embedding" in name or "embedding" in name.lower():
             sparse_params.append(param)
         else:
             dense_params.append(param)
@@ -87,38 +85,42 @@ def _build_optimizers(model: nn.Module, cfg: TrainConfig) -> list[torch.optim.Op
 
     param_groups = []
     if dense_params:
-        param_groups.append({"params": dense_params, "lr": cfg.dense_lr, "weight_decay": cfg.weight_decay})
+        param_groups.append(
+            {"params": dense_params, "lr": cfg.dense_lr, "weight_decay": cfg.weight_decay}
+        )
     if sparse_params:
         param_groups.append({"params": sparse_params, "lr": cfg.sparse_lr, "weight_decay": 0.0})
     return [torch.optim.AdamW(param_groups)]
 
 
-def _compute_multitask_bce(logits: Tensor, batch: dict[str, Tensor]) -> Tensor:
-    targets = torch.stack([batch["label_like"], batch["label_strong_like"]], dim=-1)
-    return F.binary_cross_entropy_with_logits(logits, targets)
-
-
 @torch.no_grad()
 def evaluate_model(
     model: nn.Module,
-    split: SplitTensors,
+    split: CriteoSplit,
     batch_size: int,
     device: torch.device,
-    use_amp: bool = False,
+    use_amp: bool = True,
+    preload_to_gpu: bool = False,
 ) -> EvalMetrics:
     model.eval()
-    loader = TensorBatchLoader(split, batch_size=batch_size, shuffle=False, device=device)
+    loader = CriteoBatchLoader(
+        split,
+        batch_size=batch_size,
+        shuffle=False,
+        device=device,
+        preload_to_gpu=preload_to_gpu,
+    )
 
-    all_uids: list[Tensor] = []
-    all_y_like: list[Tensor] = []
-    all_y_strong: list[Tensor] = []
+    all_y: list[Tensor] = []
     all_logits: list[Tensor] = []
     active_ratios: list[float] = []
     tok_ratio_acc: Tensor | None = None
     tok_ratio_batches = 0
 
     amp_enabled = use_amp and device.type == "cuda"
-    amp_dtype = torch.bfloat16 if (amp_enabled and torch.cuda.is_bf16_supported()) else torch.float16
+    amp_dtype = (
+        torch.bfloat16 if (amp_enabled and torch.cuda.is_bf16_supported()) else torch.float16
+    )
 
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -127,9 +129,7 @@ def evaluate_model(
     for batch in loader:
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
             out: ModelOutput = model(batch)
-        all_uids.append(batch["user_id"].detach().cpu())
-        all_y_like.append(batch["label_like"].detach().cpu())
-        all_y_strong.append(batch["label_strong_like"].detach().cpu())
+        all_y.append(batch.label.detach().cpu())
         all_logits.append(out.logits.detach().float().cpu())
         active_ratios.append(out.active_ratio)
         if out.token_active_ratios is not None:
@@ -139,12 +139,11 @@ def evaluate_model(
 
     if device.type == "cuda":
         torch.cuda.synchronize()
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    latency_ms = elapsed_ms / max(1, len(loader))
+    elapsed_s = max(1e-6, time.perf_counter() - t0)
+    latency_ms = (elapsed_s * 1000.0) / max(1, len(loader))
+    throughput = split.num_samples / elapsed_s
 
-    uids = torch.cat(all_uids, dim=0)
-    y_like = torch.cat(all_y_like, dim=0)
-    y_strong = torch.cat(all_y_strong, dim=0)
+    y_true = torch.cat(all_y, dim=0)
     logits = torch.cat(all_logits, dim=0)
     probs = torch.sigmoid(logits)
 
@@ -155,13 +154,11 @@ def evaluate_model(
     )
 
     return EvalMetrics(
-        like_auc=binary_auc(y_like, probs[:, 0]),
-        like_uauc=user_auc(uids, y_like, probs[:, 0]),
-        like_logloss=binary_logloss(y_like, logits[:, 0]),
-        strong_like_auc=binary_auc(y_strong, probs[:, 1]),
-        strong_like_uauc=user_auc(uids, y_strong, probs[:, 1]),
+        auc=binary_auc(y_true, probs),
+        logloss=binary_logloss(y_true, logits),
         active_expert_ratio=sum(active_ratios) / max(1, len(active_ratios)),
         latency_ms_per_batch=latency_ms,
+        throughput_samples_per_sec=throughput,
         token_active_ratios=mean_tok_ratios,
     )
 
@@ -169,12 +166,11 @@ def evaluate_model(
 def train_and_evaluate(
     name: str,
     model: nn.Module,
-    dataset: ML1MDataset,
+    dataset: CriteoDataset,
     cfg: TrainConfig,
-    compile_model: bool = False,
     verbose: bool = True,
 ) -> RunResult:
-    """Train a model with early stopping on Val Like-AUC and evaluate on Test."""
+    """Train a CTR model on Criteo-45M with checkpointing on best validation AUC."""
     torch.manual_seed(cfg.seed)
     device = resolve_device(cfg.device)
     if device.type == "cuda":
@@ -185,41 +181,78 @@ def train_and_evaluate(
     model = model.to(device)
     param_counts = count_parameters(model)
 
-    # Profile FLOPs/Batch(512) before optional torch.compile
-    sample_batch = {k: v[:16].to(device) for k, v in dataset.train.data.items()}
+    sample_batch = CriteoBatch(
+        dense=dataset.train.dense[:16].to(device),
+        sparse=dataset.train.sparse[:16].to(device),
+        label=dataset.train.label[:16].to(device),
+    )
     flops_512 = estimate_dense_flops_per_batch(model, sample_batch, batch_size=512)
 
-    train_model = torch.compile(model) if (compile_model and device.type == "cuda") else model
+    train_model = torch.compile(model) if (cfg.compile_model and device.type == "cuda") else model
     optimizers = _build_optimizers(model, cfg)
-    schedulers = [
-        torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.epochs), eta_min=1e-5)
-        for opt in optimizers
-    ]
 
-    amp_enabled = cfg.use_amp and device.type == "cuda"
-    amp_dtype = torch.bfloat16 if (amp_enabled and torch.cuda.is_bf16_supported()) else torch.float16
-    use_scaler = amp_enabled and amp_dtype == torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
-
-    train_loader = TensorBatchLoader(
+    train_loader = CriteoBatchLoader(
         dataset.train,
         batch_size=cfg.batch_size,
         shuffle=True,
         device=device,
+        preload_to_gpu=cfg.preload_to_gpu,
         seed=cfg.seed,
     )
+    total_steps = max(1, len(train_loader) * cfg.epochs)
+    schedulers = [
+        torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=1e-5)
+        for opt in optimizers
+    ]
+
+    amp_enabled = cfg.use_amp and device.type == "cuda"
+    amp_dtype = (
+        torch.bfloat16 if (amp_enabled and torch.cuda.is_bf16_supported()) else torch.float16
+    )
+    use_scaler = amp_enabled and amp_dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     best_val_auc = -1.0
-    best_epoch = 0
+    best_step = 0
     best_state: dict[str, Tensor] | None = None
     best_val_metrics: EvalMetrics | None = None
     patience_left = cfg.early_stop_patience
+    global_step = 0
+
+    def run_val_check() -> bool:
+        nonlocal best_val_auc, best_step, best_state, best_val_metrics, patience_left
+        val_m = evaluate_model(
+            model,
+            dataset.val,
+            batch_size=cfg.batch_size * 2,
+            device=device,
+            use_amp=cfg.use_amp,
+            preload_to_gpu=cfg.preload_to_gpu,
+        )
+        if verbose:
+            print(
+                f"  [{name}] step={global_step:06d} | val_AUC={val_m.auc:.5f} | "
+                f"val_LogLoss={val_m.logloss:.5f} | active_exp={val_m.active_expert_ratio:.2f} | "
+                f"eval_sps={val_m.throughput_samples_per_sec:,.0f}"
+            )
+        if val_m.auc > best_val_auc:
+            best_val_auc = val_m.auc
+            best_step = global_step
+            best_val_metrics = val_m
+            best_state = copy.deepcopy(model.state_dict())
+            patience_left = cfg.early_stop_patience
+        else:
+            patience_left -= 1
+        train_model.train()
+        return patience_left <= 0
 
     t_start = time.perf_counter()
+    stop_early = False
+
     for epoch in range(1, cfg.epochs + 1):
         train_model.train()
         running_loss = 0.0
-        steps = 0
+        log_steps = 0
 
         for batch in train_loader:
             for opt in optimizers:
@@ -227,10 +260,10 @@ def train_and_evaluate(
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
                 out: ModelOutput = train_model(batch)
-                loss = _compute_multitask_bce(out.logits, batch)
-                # DTSI-MoE: jointly supervise sparse h_infer stream without penalizing h_train
+                loss = F.binary_cross_entropy_with_logits(out.logits, batch.label)
                 if out.aux_logits is not None:
-                    loss = 0.5 * (loss + _compute_multitask_bce(out.aux_logits, batch))
+                    aux_bce = F.binary_cross_entropy_with_logits(out.aux_logits, batch.label)
+                    loss = 0.5 * (loss + aux_bce)
                 if out.reg_loss is not None:
                     loss = loss + out.reg_loss
 
@@ -250,47 +283,55 @@ def train_and_evaluate(
                 for opt in optimizers:
                     opt.step()
 
+            for sch in schedulers:
+                sch.step()
+
+            global_step += 1
             running_loss += float(loss.detach().item())
-            steps += 1
+            log_steps += 1
 
-        for sch in schedulers:
-            sch.step()
+            if verbose and cfg.log_interval > 0 and global_step % cfg.log_interval == 0:
+                print(
+                    f"  [{name}] epoch={epoch}/{cfg.epochs} step={global_step:06d} | "
+                    f"train_loss={running_loss / log_steps:.5f}"
+                )
+                running_loss = 0.0
+                log_steps = 0
 
-        val_m = evaluate_model(model, dataset.val, batch_size=cfg.batch_size * 2, device=device, use_amp=cfg.use_amp)
-        if verbose:
-            print(
-                f"  [{name}] Epoch {epoch:02d}/{cfg.epochs:02d} | "
-                f"loss={running_loss / max(1, steps):.4f} | "
-                f"val_AUC={val_m.like_auc:.4f} | val_UAUC={val_m.like_uauc:.4f} | "
-                f"active_exp={val_m.active_expert_ratio:.2f}"
-            )
+            if cfg.eval_every_steps > 0 and global_step % cfg.eval_every_steps == 0:
+                stop_early = run_val_check()
+                if stop_early:
+                    break
 
-        if val_m.like_auc > best_val_auc:
-            best_val_auc = val_m.like_auc
-            best_epoch = epoch
-            best_val_metrics = val_m
-            best_state = copy.deepcopy(model.state_dict())
-            patience_left = cfg.early_stop_patience
-        else:
-            patience_left -= 1
-            if patience_left <= 0:
+        if stop_early:
+            break
+        if cfg.eval_every_steps == 0 or global_step % cfg.eval_every_steps != 0:
+            stop_early = run_val_check()
+            if stop_early:
                 break
 
     train_seconds = time.perf_counter() - t_start
     if best_state is not None:
         model.load_state_dict(best_state)
 
-    # Re-estimate inference FLOPs after training (important for DTSI-MoE sparsity ratio!)
     flops_512 = estimate_dense_flops_per_batch(model, sample_batch, batch_size=512)
-    test_m = evaluate_model(model, dataset.test, batch_size=cfg.batch_size * 2, device=device, use_amp=cfg.use_amp)
-    assert best_val_metrics is not None
+    test_m = evaluate_model(
+        model,
+        dataset.test,
+        batch_size=cfg.batch_size * 2,
+        device=device,
+        use_amp=cfg.use_amp,
+        preload_to_gpu=cfg.preload_to_gpu,
+    )
+    if best_val_metrics is None:
+        raise RuntimeError("Validation did not execute during training.")
 
     return RunResult(
         name=name,
         dense_params=param_counts["dense"],
         sparse_params=param_counts["sparse"],
         flops_per_512=flops_512,
-        best_epoch=best_epoch,
+        best_step=best_step,
         train_seconds=train_seconds,
         val=best_val_metrics,
         test=test_m,

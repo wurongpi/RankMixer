@@ -1,54 +1,70 @@
-# RankMixer: Pure Modern PyTorch Academic Reproduction
+# RankMixer: Pure Modern PyTorch Reproduction on Criteo-45M
 
-Pure modern PyTorch reproduction of **RankMixer: Scaling Up Ranking Models in Industrial Recommenders** ([arXiv:2507.15551v3](https://arxiv.org/abs/2507.15551), ByteDance) with **zero external dependencies** beyond `torch` and the Python standard library.
+Academic reproduction of **RankMixer: Scaling Up Ranking Models in Industrial Recommenders** ([arXiv:2507.15551v3](https://arxiv.org/abs/2507.15551), ByteDance) implemented in pure modern PyTorch with **zero external runtime dependencies** beyond `torch` and the Python standard library.
 
-## Highlights
+## Key Design Choices
 
-- **Zero External Dependencies**: Only `torch` is required. Dataset downloading/parsing, causal sequence feature construction, exact tie-aware **AUC / UAUC / LogLoss**, and **FLOPs/Batch(512)** profiling are implemented in pure Python + PyTorch.
-- **Faithful Paper Implementation**:
-  - **Semantic Feature Tokenization** (Section 3.2, Eq. 2): Encodes 4 heterogeneous feature groups (User Profiles, Candidate Items, DIN Target-Attention Sequences, Context & Cross features) and projects semantic chunks via fused `torch.bmm`.
-  - **Parameter-Free Multi-Head Token Mixing** (Section 3.3.1, Eq. 3–5): Zero-parameter, zero-FLOP subspace head transposition (`H = T`).
-  - **Hardware-Aligned Fused Per-Token FFN** (Section 3.3.2, Eq. 6–9 & Section 4.6): Fuses all `T` independent token FFNs into single batched GEMM kernels (`torch.bmm`) for high GPU MFU.
-  - **DTSI + ReLU-Routed Sparse-MoE** (Section 3.4, Eq. 10–11): Dual routers (`h_train` dense + `h_infer` sparse) with ReLU gating and adaptive $\ell_1$ sparsity regularization, alongside Vanilla Top-k and Load-Balanced SMoE baselines.
-- **NVIDIA CUDA First**: Automatic `cuda` device selection (no MPS), TF32 matmul enabled, GPU dataset preloading, optional `--amp` (BF16/FP16) and `--compile` (`torch.compile`), and optional `--optimizer paper` (`RMSprop` for dense + `Adagrad` for sparse, Section 4.1.3).
-
-## Dataset
-
-Automatically downloads and caches **MovieLens-1M** (1,000,209 interactions, 6,040 users, 3,706 movies) with a **strict per-user chronological 80 / 10 / 10 split** (zero future leakage) and two ranking objectives (`like`: `rating >= 4`, `strong_like`: `rating == 5`) for both **AUC** and **UAUC** evaluation.
-
-## Quick Start (NVIDIA GPU)
-
-```bash
-# 1. Verify all modules, math invariants, gradients, and FLOPs profiler
-uv run python -m unittest discover -s tests -v
-
-# 2. Table 1: SOTA Comparison (DLRM-MLP, DCNv2, AutoInt, RankMixer-Dense, RankMixer-DTSI-SMoE)
-uv run rankmixer --suite main --amp --compile --epochs 10 --batch-size 2048
-
-# 3. Table 2 & 3: Component & Routing Ablations
-uv run rankmixer --suite ablation --amp --compile --epochs 10 --batch-size 2048
-
-# 4. Figure 2: Scaling Law Sweep (Small -> Base -> Large -> XL)
-uv run rankmixer --suite scaling --amp --compile --epochs 10 --batch-size 2048
-
-# 5. Figure 3 & 4: Sparse-MoE Sparsity Sweep & Per-Token Activation Diversity
-uv run rankmixer --suite smoe --amp --compile --epochs 10 --batch-size 2048
-
-# 6. Run all 4 suites and export JSON report
-uv run rankmixer --suite all --amp --compile --epochs 10 --batch-size 2048 --output-json results/ml1m_all.json
-```
+- **Zero External Dependencies**: Streaming Criteo-45M TSV preprocessing (`< 2 GB` peak host RAM), zero-copy `mmap` tensor loading (`torch.from_file`), exact tie-aware ROC-AUC / LogLoss, and `FLOPs/Batch(512)` profiling are implemented purely with Python stdlib + PyTorch.
+- **Hardware-Aligned NVIDIA CUDA Implementation**:
+  - Single fused `nn.Embedding` lookup across all 26 sparse Criteo fields with constant offsets (`CriteoFeatureEncoder`), ordered by cardinality for semantic locality.
+  - Parameter-free, zero-FLOP **Multi-Head Token Mixing** (`H = T`, Section 3.3.1, Eq. 3–5).
+  - Fused batched-GEMM **Per-Token FFN** (`torch.bmm`, Section 3.3.2, Eq. 6–9 & Section 4.6).
+  - **DTSI + ReLU-Routed Sparse-MoE** (Section 3.4, Eq. 10–11) with dual routers (`h_train` dense / `h_infer` sparse) and adaptive $\ell_1$ sparsity control, alongside Vanilla Top-$k$ and Load-Balanced SMoE baselines.
+  - Automatic `cuda` device selection (TF32 enabled, BF16/FP16 AMP, optional `--compile` and `--preload-to-gpu` for 40–80 GB GPUs, plus `--optimizer paper` for Section 4.1.3 `RMSprop + Adagrad`).
 
 ## Project Structure
 
 ```text
 src/rankmixer/
-├── config.py       # Typed dataclasses for DatasetMeta, RankMixerConfig, TrainConfig
-├── data.py         # Pure stdlib + PyTorch MovieLens-1M pipeline (4 semantic groups, causal seq)
-├── metrics.py      # Exact vectorized AUC, UAUC, LogLoss, Dense/Sparse params, FLOPs/512
-├── modules.py      # SemanticTokenizer, MultiHeadTokenMixing, PerTokenFFN, DTSISparseMoEFFN, RankMixer
-├── baselines.py    # DLRM-MLP, DCNv2, AutoInt sharing the exact same SemanticFeatureEncoder
-├── train.py        # NVIDIA CUDA training loop (AMP, TF32, torch.compile, dual optimizer)
-└── experiments.py  # CLI benchmark suites (main, ablation, scaling, smoe, all)
+├── config.py              # CriteoSchema, RankMixerConfig, TrainConfig
+├── cli.py                 # Entry point (`rankmixer`)
+├── data/
+│   ├── criteo.py          # Streaming 2-pass Criteo-45M preprocessor & mmap loader
+│   └── loader.py          # Pinned-memory streaming & GPU-preloaded batch iterator
+├── models/
+│   ├── embeddings.py      # Fused CriteoFeatureEncoder (13 dense + 26 sparse)
+│   ├── rankmixer.py       # SemanticTokenizer, MultiHeadTokenMixing, PerTokenFFN, RankMixer
+│   ├── moe.py             # DTSISparseMoEFFN & VanillaSparseMoEFFN
+│   └── baselines.py       # DLRM-MLP, DCNv2, AutoInt
+├── engine/
+│   ├── metrics.py         # Pure PyTorch tie-aware AUC, LogLoss, Params & FLOPs/512
+│   └── trainer.py         # NVIDIA CUDA training & evaluation engine
+└── benchmarks/
+    └── suites.py          # Table 1 (main), Table 2&3 (ablation), Fig. 2 (scaling), Fig. 3&4 (smoe)
 tests/
 └── test_rankmixer.py
 ```
+
+## Usage (NVIDIA GPU)
+
+### 1. Run Unit Tests & Local Smoke Test
+
+```bash
+uv run python -m unittest discover -s tests -v
+uv run rankmixer --suite main --synthetic-rows 20000 --cache-dir data/criteo_syn --epochs 2 --batch-size 1024
+```
+
+### 2. Full Criteo-45M Academic Benchmarks
+
+Preprocess an existing `train.txt` (or pass `--download` once to fetch `dac.tar.gz`, ~4.5 GB):
+
+```bash
+# Table 1: SOTA Comparison (DLRM-MLP, DCNv2, AutoInt, RankMixer-Dense, RankMixer-DTSI-SMoE)
+uv run rankmixer --suite main --raw-file /path/to/criteo/train.txt --cache-dir data/criteo_bin \
+  --epochs 1 --batch-size 4096 --compile
+
+# Table 2 & 3: Component & Routing Ablations
+uv run rankmixer --suite ablation --cache-dir data/criteo_bin --epochs 1 --batch-size 4096 --compile
+
+# Figure 2: Scaling Law (Small -> Base -> Large -> RankMixer-100M)
+uv run rankmixer --suite scaling --cache-dir data/criteo_bin --epochs 1 --batch-size 4096 --compile
+
+# Figure 3 & 4: Sparse-MoE Sparsity Sweep & Per-Token Activation Diversity
+uv run rankmixer --suite smoe --cache-dir data/criteo_bin --epochs 1 --batch-size 4096 --compile
+
+# Run all 4 suites on A100/H100 (preloading ~7.5 GB dataset directly into VRAM)
+uv run rankmixer --suite all --cache-dir data/criteo_bin \
+  --epochs 1 --batch-size 4096 --compile --preload-to-gpu --output-json results/criteo_all.json
+```
+
+> Use `--optimizer paper --dense-lr 1e-3 --sparse-lr 1e-2` to switch from `AdamW` to Section 4.1.3's `RMSprop (dense) + Adagrad (sparse)` split.
