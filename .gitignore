@@ -9,6 +9,6 @@ wheels/
 # Virtual environments
 .venv
 
-# Datasets and experiment outputs
-data/
-results/
+# Datasets and experiment outputs (repo root only)
+/data/
+/results/
