@@ -262,19 +262,25 @@ class RankMixerBlock(nn.Module):
         mixed = self.mixer(x)
         s = self.norm1(mixed + x if self.use_skip else mixed)
 
-        if isinstance(self.ffn, (DTSISparseMoEFFN, VanillaSparseMoEFFN)):
-            v_main, v_infer, reg_loss, active_ratio, token_ratios = self.ffn(s)
+        if isinstance(self.ffn, DTSISparseMoEFFN):
+            s_infer: Tensor | None = None
+            if x_infer is not None:
+                m_inf = self.mixer(x_infer)
+                s_infer = self.norm1(m_inf + x_infer if self.use_skip else m_inf)
+
+            v_main, v_infer, reg_loss, active_ratio, token_ratios = self.ffn(s, s_infer=s_infer)
             out_main = self.norm2(v_main + s if self.use_skip else v_main)
 
             out_infer: Tensor | None = None
             if v_infer is not None:
-                if x_infer is None:
-                    s_base = s
-                else:
-                    m_inf = self.mixer(x_infer)
-                    s_base = self.norm1(m_inf + x_infer if self.use_skip else m_inf)
+                s_base = s if s_infer is None else s_infer
                 out_infer = self.norm2(v_infer + s_base if self.use_skip else v_infer)
             return out_main, out_infer, reg_loss, active_ratio, token_ratios
+
+        if isinstance(self.ffn, VanillaSparseMoEFFN):
+            v_main, _, reg_loss, active_ratio, token_ratios = self.ffn(s)
+            out_main = self.norm2(v_main + s if self.use_skip else v_main)
+            return out_main, None, reg_loss, active_ratio, token_ratios
 
         v = self.ffn(s)
         out = self.norm2(v + s if self.use_skip else v)

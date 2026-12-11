@@ -55,39 +55,49 @@ def resolve_device(device_str: str = "auto") -> torch.device:
     return torch.device(device_str)
 
 
-def _split_dense_sparse_params(model: nn.Module) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
-    dense_params: list[nn.Parameter] = []
+def _split_dense_sparse_params(
+    model: nn.Module,
+) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
+    dense_decay: list[nn.Parameter] = []
+    dense_no_decay: list[nn.Parameter] = []
     sparse_params: list[nn.Parameter] = []
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
         if "sparse_embedding" in name or "embedding" in name.lower():
             sparse_params.append(param)
+        elif "router_" in name or "norm" in name or name.endswith(".bias") or name.endswith("_b"):
+            dense_no_decay.append(param)
         else:
-            dense_params.append(param)
-    return dense_params, sparse_params
+            dense_decay.append(param)
+    return dense_decay, dense_no_decay, sparse_params
 
 
 def _build_optimizers(model: nn.Module, cfg: TrainConfig) -> list[torch.optim.Optimizer]:
-    dense_params, sparse_params = _split_dense_sparse_params(model)
+    dense_decay, dense_no_decay, sparse_params = _split_dense_sparse_params(model)
     if cfg.optimizer == "paper":
         # Section 4.1.3: RMSprop for dense parameters + Adagrad for sparse embeddings
         opts: list[torch.optim.Optimizer] = []
-        if dense_params:
-            opts.append(
-                torch.optim.RMSprop(
-                    dense_params, lr=cfg.dense_lr, alpha=0.99, weight_decay=cfg.weight_decay
-                )
+        dense_groups = []
+        if dense_decay:
+            dense_groups.append(
+                {"params": dense_decay, "lr": cfg.dense_lr, "weight_decay": cfg.weight_decay}
             )
+        if dense_no_decay:
+            dense_groups.append({"params": dense_no_decay, "lr": cfg.dense_lr, "weight_decay": 0.0})
+        if dense_groups:
+            opts.append(torch.optim.RMSprop(dense_groups, lr=cfg.dense_lr, alpha=0.99))
         if sparse_params:
             opts.append(torch.optim.Adagrad(sparse_params, lr=cfg.sparse_lr))
         return opts
 
     param_groups = []
-    if dense_params:
+    if dense_decay:
         param_groups.append(
-            {"params": dense_params, "lr": cfg.dense_lr, "weight_decay": cfg.weight_decay}
+            {"params": dense_decay, "lr": cfg.dense_lr, "weight_decay": cfg.weight_decay}
         )
+    if dense_no_decay:
+        param_groups.append({"params": dense_no_decay, "lr": cfg.dense_lr, "weight_decay": 0.0})
     if sparse_params:
         param_groups.append({"params": sparse_params, "lr": cfg.sparse_lr, "weight_decay": 0.0})
     return [torch.optim.AdamW(param_groups)]
@@ -200,10 +210,18 @@ def train_and_evaluate(
         seed=cfg.seed,
     )
     total_steps = max(1, len(train_loader) * cfg.epochs)
-    schedulers = [
-        torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=1e-5)
-        for opt in optimizers
-    ]
+    warmup_steps = max(1, int(0.05 * total_steps)) if total_steps > 20 else 0
+
+    def _lr_lambda(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        progress = min(1.0, max(0.0, progress))
+        import math
+
+        return 0.01 + 0.99 * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    schedulers = [torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda) for opt in optimizers]
 
     amp_enabled = cfg.use_amp and device.type == "cuda"
     amp_dtype = (

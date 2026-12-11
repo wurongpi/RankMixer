@@ -134,8 +134,13 @@ def run_ablation_suite(
 def run_scaling_suite(
     dataset: CriteoDataset, train_cfg: TrainConfig, embed_dim: int = 16
 ) -> list[RunResult]:
+    import dataclasses
+    import math
+
     schema = dataset.schema
-    # Mirrors Section 4.3 scaling up to paper's RankMixer-100M shape (T=16, D=768, L=2)
+    # Mirrors Section 4.3 scaling up to paper's RankMixer-100M shape (T=16, D=768, L=2).
+    # Apply width-aware dense LR scaling (1 / sqrt(D / 256)) and light dropout on wider models
+    # to prevent 1-epoch overshooting on Criteo-45M.
     configs = [
         (
             "RM-Small (T=8,D=128,L=2)",
@@ -152,20 +157,31 @@ def run_scaling_suite(
         (
             "RM-Large (T=16,D=512,L=2)",
             RankMixerConfig(
-                embed_dim=embed_dim, num_tokens=16, d_model=512, num_layers=2, ffn_expansion=2.0
+                embed_dim=embed_dim,
+                num_tokens=16,
+                d_model=512,
+                num_layers=2,
+                ffn_expansion=2.0,
+                dropout=0.1,
             ),
         ),
         (
             "RM-100M (T=16,D=768,L=2)",
             RankMixerConfig(
-                embed_dim=embed_dim, num_tokens=16, d_model=768, num_layers=2, ffn_expansion=2.5
+                embed_dim=embed_dim,
+                num_tokens=16,
+                d_model=768,
+                num_layers=2,
+                ffn_expansion=2.5,
+                dropout=0.1,
             ),
         ),
     ]
-    results = [
-        train_and_evaluate(name, RankMixer(schema, cfg), dataset, train_cfg)
-        for name, cfg in configs
-    ]
+    results: list[RunResult] = []
+    for name, cfg in configs:
+        width_scale = math.sqrt(256.0 / max(256, cfg.d_model))
+        run_cfg = dataclasses.replace(train_cfg, dense_lr=train_cfg.dense_lr * width_scale)
+        results.append(train_and_evaluate(name, RankMixer(schema, cfg), dataset, run_cfg))
     print_results_table(
         "Figure 2 Reproduction: RankMixer Scaling Law on Criteo-45M",
         results,

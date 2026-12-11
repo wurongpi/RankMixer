@@ -30,8 +30,8 @@ class DTSISparseMoEFFN(nn.Module):
         num_experts: int = 4,
         expert_expansion: float = 1.0,
         target_sparsity: float = 0.5,
-        l1_lambda: float = 5e-4,
-        l1_adapt_rate: float = 1.02,
+        l1_lambda: float = 1e-4,
+        l1_adapt_rate: float = 1.005,
         dropout: float = 0.0,
     ) -> None:
         super().__init__()
@@ -43,7 +43,8 @@ class DTSISparseMoEFFN(nn.Module):
         self.l1_adapt_rate = l1_adapt_rate
         self.dropout = dropout
 
-        self.register_buffer("l1_lambda", torch.tensor(l1_lambda, dtype=torch.float32))
+        init_lambda = 0.0 if target_sparsity >= 1.0 else l1_lambda
+        self.register_buffer("l1_lambda", torch.tensor(init_lambda, dtype=torch.float32))
 
         # Per-token, per-expert fused weights: (T, N_e, D, H_e) and (T, N_e, H_e, D)
         self.w1 = nn.Parameter(torch.empty(num_tokens, num_experts, d_model, self.hidden_dim))
@@ -56,15 +57,16 @@ class DTSISparseMoEFFN(nn.Module):
                 nn.init.kaiming_uniform_(self.w1[t, e], a=math.sqrt(5))
                 nn.init.kaiming_uniform_(self.w2[t, e], a=math.sqrt(5))
 
-        # Dual per-token routers: h_train (dense training) and h_infer (sparse inference)
+        # Dual per-token routers: h_train (dense training) and h_infer (sparse inference).
+        # Small weight std + positive bias ensures all experts start active (no dead ReLU at step 0).
         self.router_train_w = nn.Parameter(torch.empty(num_tokens, d_model, num_experts))
-        self.router_train_b = nn.Parameter(torch.full((num_tokens, 1, num_experts), 0.5))
+        self.router_train_b = nn.Parameter(torch.full((num_tokens, 1, num_experts), 1.0))
         self.router_infer_w = nn.Parameter(torch.empty(num_tokens, d_model, num_experts))
-        self.router_infer_b = nn.Parameter(torch.full((num_tokens, 1, num_experts), 0.35))
+        init_infer_b = 1.0 if target_sparsity >= 1.0 else 0.5
+        self.router_infer_b = nn.Parameter(torch.full((num_tokens, 1, num_experts), init_infer_b))
 
-        for t in range(num_tokens):
-            nn.init.xavier_uniform_(self.router_train_w[t])
-            nn.init.xavier_uniform_(self.router_infer_w[t])
+        nn.init.normal_(self.router_train_w, mean=0.0, std=0.02)
+        nn.init.normal_(self.router_infer_w, mean=0.0, std=0.02)
 
         self.last_forward_flops = 0
         self.last_active_ratio: float = 1.0
@@ -87,11 +89,17 @@ class DTSISparseMoEFFN(nn.Module):
         out = torch.bmm(h, w2_flat) + b2_flat
         return out.view(t, ne, bsz, d).permute(2, 0, 1, 3).contiguous()  # (B, T, N_e, D)
 
-    def forward(self, s: Tensor) -> tuple[Tensor, Tensor | None, Tensor | None, float, Tensor]:
+    def forward(
+        self, s: Tensor, s_infer: Tensor | None = None
+    ) -> tuple[Tensor, Tensor | None, Tensor | None, float, Tensor]:
         bsz, t, d = s.shape
         x_tbd = s.transpose(0, 1).contiguous()
 
-        logits_infer = (torch.bmm(x_tbd, self.router_infer_w) + self.router_infer_b).transpose(0, 1)
+        x_infer_tbd = x_tbd if s_infer is None else s_infer.transpose(0, 1).contiguous()
+
+        logits_infer = (
+            torch.bmm(x_infer_tbd, self.router_infer_w) + self.router_infer_b
+        ).transpose(0, 1)
         g_infer = F.relu(logits_infer)  # (B, T, N_e)
 
         active_mask = (g_infer > 0).to(s.dtype)
@@ -100,25 +108,37 @@ class DTSISparseMoEFFN(nn.Module):
         self.last_active_ratio = active_ratio
         self.last_token_active_ratios = token_ratios
 
-        expert_outs = self._compute_all_experts(x_tbd)
-        out_infer = torch.einsum("bte,bted->btd", g_infer, expert_outs)
-
         if self.training:
+            expert_outs_train = self._compute_all_experts(x_tbd)
+            expert_outs_infer = (
+                expert_outs_train if s_infer is None else self._compute_all_experts(x_infer_tbd)
+            )
+            out_infer = torch.einsum("bte,bted->btd", g_infer, expert_outs_infer)
+
             logits_train = (torch.bmm(x_tbd, self.router_train_w) + self.router_train_b).transpose(
                 0, 1
             )
             g_train = F.relu(logits_train)
-            out_train = torch.einsum("bte,bted->btd", g_train, expert_outs)
+            out_train = torch.einsum("bte,bted->btd", g_train, expert_outs_train)
 
-            # Normalized L1 penalty applied solely to h_infer (Eq. 11)
-            l1_term = g_infer.mean()
-            reg_loss = float(self.l1_lambda.item()) * l1_term
+            # Adaptive L1 penalty applied solely to h_infer (Eq. 11).
+            # When target_sparsity >= 1.0, disable L1 penalty so full activation is preserved.
+            reg_loss: Tensor | None = None
+            if self.target_sparsity < 1.0:
+                lam = float(self.l1_lambda.item())
+                reg_loss = lam * g_infer.mean()
+                # Gentle dead-ReLU rescue when sparsity drops below target band
+                if active_ratio < self.target_sparsity - 0.02:
+                    revive = F.relu(0.05 - logits_infer).mean()
+                    reg_loss = reg_loss + 1e-3 * revive
 
-            with torch.no_grad():
-                if active_ratio > self.target_sparsity + 0.02:
-                    self.l1_lambda.mul_(self.l1_adapt_rate).clamp_(max=0.05)
-                elif active_ratio < self.target_sparsity - 0.02:
-                    self.l1_lambda.div_(self.l1_adapt_rate).clamp_(min=1e-6)
+                with torch.no_grad():
+                    if active_ratio > self.target_sparsity + 0.02:
+                        self.l1_lambda.mul_(self.l1_adapt_rate).clamp_(min=1e-5, max=0.02)
+                    elif active_ratio < self.target_sparsity - 0.02:
+                        self.l1_lambda.div_(self.l1_adapt_rate).clamp_(min=0.0)
+                        if self.l1_lambda.item() < 1e-6:
+                            self.l1_lambda.zero_()
 
             self.last_forward_flops = (
                 4 * bsz * t * self.num_experts * d * self.hidden_dim
@@ -126,6 +146,8 @@ class DTSISparseMoEFFN(nn.Module):
             )
             return out_train, out_infer, reg_loss, active_ratio, token_ratios
 
+        expert_outs_infer = self._compute_all_experts(x_infer_tbd)
+        out_infer = torch.einsum("bte,bted->btd", g_infer, expert_outs_infer)
         self.last_forward_flops = int(
             round(
                 4 * bsz * t * self.num_experts * d * self.hidden_dim * active_ratio

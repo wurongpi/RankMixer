@@ -68,8 +68,8 @@ class RankMixerConfig:
     num_experts: int = 4  # N_e experts per token
     expert_expansion: float = 1.0  # Per-expert hidden dim = int(expert_expansion * D)
     target_sparsity: float = 0.5  # Target active expert fraction s in (0, 1]
-    moe_l1_lambda: float = 5e-4  # Initial adaptive L1 coefficient lambda
-    moe_l1_adapt_rate: float = 1.02  # Multiplicative step for adaptive lambda (ReMoE)
+    moe_l1_lambda: float = 1e-4  # Initial adaptive L1 coefficient lambda
+    moe_l1_adapt_rate: float = 1.005  # Multiplicative step for adaptive lambda (ReMoE)
     moe_lb_weight: float = 1e-2  # Switch load-balance weight for balanced_smoe
 
     def __post_init__(self) -> None:
